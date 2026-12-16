@@ -61,11 +61,18 @@ class Config:
     TIMEOUT_READ = 1.5
 
     MAX_WORKERS = 30
+    # 远程源并发拉取数（与测速并发分开，避免网络抖动互相影响）
+    MAX_FETCH_WORKERS = 8
 
     # 黑名单写入模式（bool）：
     #   True  = 合并（保留旧黑名单 + 追加新失败）
     #   False = 复写（只保留本次检测失败的链接）
     BLACKLIST_MERGE = False
+
+def normalize_url(url):
+    """黑名单、白名单、待检测源统一用这个规则，避免后缀导致误判"""
+    return url.strip().split('#')[0].split('$')[0].strip()
+
 
 class StreamChecker:
     def __init__(self, manual_urls=None):
@@ -107,46 +114,50 @@ class StreamChecker:
                         else:
                             url = line
                         if '://' in url:
-                            blacklist.add(url)
+                            blacklist.add(normalize_url(url))
                 logger.info(f"加载黑名单: {len(blacklist)} 个链接")
         except Exception as e:
             logger.error(f"加载黑名单失败: {e}")
         return blacklist
 
-    def _save_blacklist(self):
+    def _save_blacklist(self, pre_fail=None):
+        pre_fail = pre_fail or []
+
         # 复写模式：无论本次是否有新失败，都重写黑名单文件
         if not Config.BLACKLIST_MERGE:
-            self._write_blacklist_file(self.new_failed_urls)
-            logger.info(f"黑名单已复写: {len(self.new_failed_urls)} 个")
+            urls = {u.split(',', 1)[1].strip() if ',' in u else u for u in pre_fail}
+            urls |= self.new_failed_urls
+            self._write_blacklist_file(urls)
+            logger.info(f"黑名单已复写: {len(urls)} 个")
             return
 
         # 合并模式：没有新失败就不动文件
-        if not self.new_failed_urls:
+        if not self.new_failed_urls and not pre_fail:
             return
 
         try:
             existing_lines = []
-            has_header = False
             if os.path.exists(FILE_PATHS["blacklist_auto"]):
                 with open(FILE_PATHS["blacklist_auto"], 'r', encoding='utf-8') as f:
                     existing_lines = [line.rstrip('\n') for line in f]
-                    for line in existing_lines[:3]:
-                        if line.startswith('更新时间') or line.startswith('blacklist'):
-                            has_header = True
 
-            all_content = []
-            if not has_header:
-                bj_time = datetime.now(timezone.utc) + timedelta(hours=8)
-                version = f"{bj_time.strftime('%Y%m%d %H:%M')},url"
-                all_content.extend(["更新时间,#genre#", version, "", "blacklist,#genre#"])
+            # 表头每次都重建：只按 has_header 判断会出现“跳过旧表头但又不写新表头”的空表头文件
+            bj_time = datetime.now(timezone.utc) + timedelta(hours=8)
+            version = f"{bj_time.strftime('%Y%m%d %H:%M')},url"
+            all_content = ["更新时间,#genre#", version, "", "失败链接,#genre#"]
 
             existing_urls = set()
             for line in existing_lines:
-                if line and not line.startswith('更新时间') and not line.startswith('blacklist') and line.strip():
-                    url = line.split(',')[-1].strip() if ',' in line else line.strip()
-                    if url and '://' in url and url not in existing_urls:
-                        existing_urls.add(url)
-                        all_content.append(line)
+                line = line.strip()
+                if not line or line.endswith(',#genre#'):
+                    continue
+                if line.startswith('更新时间') or line.startswith('blacklist') or line.startswith('失败链接'):
+                    continue
+                # URL 可能自带逗号，只能切第一个逗号
+                url = line.split(',', 1)[1].strip() if ',' in line else line
+                if url and '://' in url and url not in existing_urls:
+                    existing_urls.add(url)
+                    all_content.append(line)
 
             for url in self.new_failed_urls:
                 if url not in existing_urls:
@@ -184,19 +195,37 @@ class StreamChecker:
         context.verify_mode = ssl.CERT_NONE
         return context
 
+    @property
+    def http_opener(self):
+        """SSLContext 与 opener 只建一次，避免每个 URL 都重建（4.4 万 URL 约 70s 纯开销）"""
+        opener = getattr(self, "_http_opener", None)
+        if opener is None:
+            opener = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=self.create_ssl_context())
+            )
+            self._http_opener = opener
+        return opener
+
     def check_http(self, url, timeout):
         start = time.perf_counter()
-        try:
-            headers = {"User-Agent": Config.USER_AGENT, "Connection": "close", "Range": "bytes=0-512"}
-            req = urllib.request.Request(url, headers=headers, method="HEAD")
-            opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=self.create_ssl_context()))
-            with opener.open(req, timeout=timeout) as resp:
-                elapsed = (time.perf_counter() - start) * 1000
-                return 200 <= resp.getcode() < 400, round(elapsed, 2)
-        except urllib.error.HTTPError as e:
-            return e.code in (301,302), round((time.perf_counter()-start)*1000,2)
-        except:
-            return False, round((time.perf_counter()-start)*1000,2)
+        headers = {"User-Agent": Config.USER_AGENT, "Connection": "close", "Range": "bytes=0-512"}
+        # 部分源不支持 HEAD（返回 405/501），这类情况必须回退到 GET 带 Range 探测，
+        # 否则会把可用源误判为失效、写进黑名单
+        for method in ("HEAD", "GET"):
+            try:
+                req = urllib.request.Request(url, headers=headers, method=method)
+                with self.http_opener.open(req, timeout=timeout) as resp:
+                    elapsed = (time.perf_counter() - start) * 1000
+                    return 200 <= resp.getcode() < 400, round(elapsed, 2)
+            except urllib.error.HTTPError as e:
+                if method == "HEAD" and e.code in (403, 405, 501):
+                    continue  # 服务器不接受 HEAD，改用 GET 复测
+                return e.code in (301, 302), round((time.perf_counter() - start) * 1000, 2)
+            except Exception:
+                if method == "HEAD":
+                    continue
+                break
+        return False, round((time.perf_counter() - start) * 1000, 2)
 
     def check_rtmp_rtsp(self, url, timeout):
         start = time.perf_counter()
@@ -249,21 +278,31 @@ class StreamChecker:
         except:
             return False, round((time.perf_counter()-start)*1000,2)
 
+    def _fetch_one(self, url):
+        req = urllib.request.Request(quote(unquote(url), safe=':/?&=#'), headers={"User-Agent":Config.USER_AGENT_URL})
+        with urllib.request.urlopen(req, timeout=Config.TIMEOUT_FETCH) as r:
+            c = r.read().decode('utf-8','replace')
+        if "#EXTM3U" in c:
+            return self.parse_m3u(c)
+        return [l.strip() for l in c.split('\n') if l.strip() and '://' in l and ',' in l]
+
     def fetch_remote(self, urls):
+        """并发拉取：112 个源串行时最坏要等 112×5s=9 分钟"""
         all_lines = []
-        for url in urls:
-            try:
-                req = urllib.request.Request(quote(unquote(url), safe=':/?&=#'), headers={"User-Agent":Config.USER_AGENT_URL})
-                with urllib.request.urlopen(req, timeout=Config.TIMEOUT_FETCH) as r:
-                    c = r.read().decode('utf-8','replace')
-                    if "#EXTM3U" in c:
-                        lines = self.parse_m3u(c)
-                    else:
-                        lines = [l.strip() for l in c.split('\n') if l.strip() and '://' in l and ',' in l]
-                    all_lines.extend(lines)
-                    logger.info(f"获取 {url} → {len(lines)} 条")
-            except Exception as e:
-                logger.error(f"拉取失败 {url}: {e}")
+        if not urls:
+            return all_lines
+        workers = min(Config.MAX_FETCH_WORKERS, len(urls))
+        with ThreadPoolExecutor(workers) as pool:
+            futures = {pool.submit(self._fetch_one, u): u for u in urls}
+            for fut in as_completed(futures):
+                url = futures[fut]
+                try:
+                    lines = fut.result()
+                except Exception as e:
+                    logger.error(f"拉取失败 {url}: {e}")
+                    continue
+                all_lines.extend(lines)
+                logger.info(f"获取 {url} → {len(lines)} 条")
         return all_lines
 
     def parse_m3u(self, content):
@@ -282,7 +321,7 @@ class StreamChecker:
         for line in self.read_file(FILE_PATHS["whitelist_manual"]):
             if ',' in line and '://' in line:
                 n, u = line.split(',',1)
-                self.whitelist_urls.add(u.strip())
+                self.whitelist_urls.add(normalize_url(u))
                 self.whitelist_lines.append(line)
         logger.info(f"白名单: {len(self.whitelist_urls)} 个")
 
@@ -292,7 +331,7 @@ class StreamChecker:
         for line in lines:
             if ',' not in line or '://' not in line: continue
             n, u = line.split(',',1)
-            u = u.strip().split('#')[0].split('$')[0]
+            u = normalize_url(u)
             full = f"{n},{u}"
             url2line[u] = full
             if u in self.blacklist_urls and u not in self.whitelist_urls:
@@ -347,12 +386,10 @@ class StreamChecker:
         for l,rt in ok: resp.append(f"{rt:.2f}ms,{l}")
         clean = ["更新时间,#genre#", ver, "", "直播源,#genre#"]
         clean.extend(l for l,_ in ok)
-        fail = ["更新时间,#genre#", ver, "", "失败链接,#genre#"]
-        fail.extend(bad+pre_fail)
         self._write(FILE_PATHS["whitelist_respotime"], resp)
         self._write(FILE_PATHS["whitelist_auto"], clean)
-        self._write(FILE_PATHS["blacklist_auto"], fail)
-        logger.info(f"保存成功：白名单{len(ok)}条，黑名单{len(bad+pre_fail)}条")
+        # 黑名单由 _save_blacklist 负责写入：这里若再写一次会覆盖掉合并模式累积的旧记录
+        logger.info(f"保存成功：白名单{len(ok)}条，本轮失败{len(bad+pre_fail)}条")
 
     def _write(self, p, lines):
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -376,7 +413,7 @@ class StreamChecker:
         all_lines.extend(self.whitelist_lines)
         tc, pf, ul = self.prepare_lines(all_lines)
         s, f = self.batch_check(tc, ul)
-        self._save_blacklist()
+        self._save_blacklist(pf)
         self.save_results(s,f,pf)
         logger.info(f"总耗时：{(datetime.now()-self.start_time).total_seconds():.1f}s")
         logger.info("="*50)
@@ -418,6 +455,23 @@ def parse_args(argv):
         i += 1
 
     Config.BLACKLIST_MERGE = merge
+
+    # 并发与超时允许用环境变量覆盖，便于在 CI 上调参
+    for name, caster in (
+        ("MAX_WORKERS", int),
+        ("MAX_FETCH_WORKERS", int),
+        ("TIMEOUT_CHECK", float),
+        ("TIMEOUT_CONNECT", float),
+        ("TIMEOUT_READ", float),
+    ):
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            continue
+        try:
+            setattr(Config, name, caster(raw))
+        except ValueError:
+            logger.warning(f"环境变量 {name}={raw!r} 无效，使用默认值 {getattr(Config, name)}")
+
     return manual_urls
 
 if __name__ == "__main__":
