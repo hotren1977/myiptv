@@ -1,8 +1,8 @@
 name: 同步上游脚本
 
 # 只同步“脚本”，运行结果一律不动：
-#   同步：.github/workflows/、main.py、assets/whitelist-blacklist/main.py
-#   不动：live*.m3u/txt、e.xml、e.xml.gz、assets/*.txt、logo/ 等
+#   同步：main.py、assets/whitelist-blacklist/main.py
+#   不动：.github/workflows/（默认 GITHUB_TOKEN 无 Workflows 权限，推工作流文件会被拒；上游工作流变更需手动抄）、live*.m3u/txt、e.xml、e.xml.gz、assets/*.txt、logo/ 等
 # 上游：CCSH/IPTV（main 分支）
 # 注意：同步脚本自身（sync-scripts.yml）不会被上游覆盖或删除。
 
@@ -33,7 +33,6 @@ jobs:
 
           SYNC_FILE=".github/workflows/sync-scripts.yml"
           SCRIPT_PATHS=(
-            ".github/workflows"
             "main.py"
             "assets/whitelist-blacklist/main.py"
           )
